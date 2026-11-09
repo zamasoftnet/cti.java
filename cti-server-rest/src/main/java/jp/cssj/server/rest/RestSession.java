@@ -461,9 +461,21 @@ public class RestSession {
 							public void close() throws IOException {
 								super.close();
 								File resultFile = null;
-								if (file.length() > 0L) {
-									resultFile = File.createTempFile("copper-rest-result-stable-", ".dat");
-									Files.copy(file.toPath(), resultFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+								try {
+									if (file.length() > 0L) {
+										resultFile = File.createTempFile("copper-rest-result-stable-", ".dat");
+										Files.move(file.toPath(), resultFile.toPath(),
+												java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+									}
+								} catch (IOException | RuntimeException e) {
+									if (resultFile != null) {
+										resultFile.delete();
+									}
+									throw e;
+								} finally {
+									// Only the stable file is registered, so the working file always goes (2026-11-06). It
+									// was copied and left behind: one file per result stayed in the temporary directory.
+									file.delete();
 								}
 								synchronized (RestSession.this) {
 									File previous = uriToResult.get(uri);
@@ -479,10 +491,6 @@ public class RestSession {
 											resultsAfterError.add(uri);
 										} else {
 											resultsAfterError.remove(uri);
-										}
-									} else {
-										if (previous == null) {
-											file.delete();
 										}
 									}
 									RestSession.this.notifyAll();
@@ -1330,10 +1338,8 @@ public class RestSession {
 	void resultByPath(HttpServletRequest req, HttpServletResponse res, String uri)
 			throws IOException, FileUploadException, ServletException {
 		this.accessed = System.currentTimeMillis();
-		if (this.transcode == null || this.transcode.uriToResult == null) {
-			noResult(req, res);
-			return;
-		}
+		// No check of the conversion here: outside the session's lock it can read a stale null and send 404 for a
+		// result already there. writeResult checks under the lock.
 		this.writeResult(req, res, uri, true);
 	}
 
@@ -1356,15 +1362,43 @@ public class RestSession {
 	 */
 	private void writeResult(HttpServletRequest req, HttpServletResponse res, String uri, boolean declareEncoding)
 			throws IOException, FileUploadException, ServletException {
+		final URI resultURI;
 		try {
-			URI resultURI = URIHelper.create(RestServlet.CHARSET, uri);
-			File file = this.transcode.uriToResult.get(resultURI);
-			if (file == null) {
-				noResult(req, res);
-				return;
+			resultURI = URIHelper.create(RestServlet.CHARSET, uri);
+		} catch (URISyntaxException e) {
+			noResult(req, res);
+			return;
+		}
+		// Look the result up and open it under the session's lock, and send it outside the lock (2026-11-06).
+		// The conversion thread adds results to these HashMaps under the same lock; the path form read them without
+		// it, and a lookup during a resize of the map missed a result that was there: one font of a page streamed to
+		// cti.li came back 404 while its neighbours, closed just before and after it, came back 200. Opening the file
+		// under the lock also keeps a result replaced under the same URI, whose previous file is deleted, readable.
+		final long length;
+		final SourceMetadata metaSource;
+		InputStream in = null;
+		synchronized (this) {
+			// A reset or close of the session empties these fields outside the lock (dispose): read each once.
+			final TranscodeTask transcode = this.transcode;
+			final Map<URI, File> results = transcode == null ? null : transcode.uriToResult;
+			final Map<URI, SourceMetadata> metadata = transcode == null ? null : transcode.uriToSourceMetadata;
+			final File file = results == null ? null : results.get(resultURI);
+			metaSource = metadata == null ? null : metadata.get(resultURI);
+			length = file == null ? -1L : file.length();
+			if (file != null) {
+				try {
+					in = new FileInputStream(file);
+				} catch (FileNotFoundException e) {
+					// Deleted by a reset or close of the session since it was looked up
+				}
 			}
-			SourceMetadata metaSource = this.transcode.uriToSourceMetadata.get(resultURI);
-			res.setContentLengthLong(file.length());
+		}
+		if (in == null) {
+			noResult(req, res);
+			return;
+		}
+		try (InputStream body = in) {
+			res.setContentLengthLong(length);
 			res.setContentType(ServletHelper.getContentType(metaSource));
 			if (declareEncoding) {
 				final String name = resultURI.toString();
@@ -1373,11 +1407,7 @@ public class RestSession {
 					res.setHeader("Content-Encoding", "gzip");
 				}
 			}
-			try (InputStream in = new FileInputStream(file)) {
-				IOUtils.copy(in, res.getOutputStream());
-			}
-		} catch (URISyntaxException e) {
-			noResult(req, res);
+			IOUtils.copy(body, res.getOutputStream());
 		}
 	}
 
