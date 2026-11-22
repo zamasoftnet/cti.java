@@ -42,7 +42,7 @@ import net.zamasoft.zstream.resolver.protocol.stream.StreamSource;
  * @version $Id: Main.java 1593 2019-12-03 07:02:17Z miyabe $
  */
 public final class Main {
-	private static final Options OPTIONS = new Options();
+	static final Options OPTIONS = new Options();
 	static {
 		{
 			OptionGroup optGroup = new OptionGroup();
@@ -57,21 +57,23 @@ public final class Main {
 				optGroup.addOption(opt);
 			}
 
-			{
-				Option opt = new Option("in", "input-file", true, "入力ファイルを指定する。");
-				opt.setArgs(1);
-				opt.setArgName("入力ファイル");
-				optGroup.addOption(opt);
-			}
-
-			{
-				Option opt = new Option("uri", "input-uri", true, "入力URIを指定する。");
-				opt.setArgs(1);
-				opt.setArgName("入力URI");
-				optGroup.addOption(opt);
-			}
-
 			OPTIONS.addOptionGroup(optGroup);
+		}
+
+		// -in and -uri may be given together (the file's data under the given document URI), so they are not in
+		// the exclusive group above: there the parser refused the documented combination.
+		{
+			Option opt = new Option("in", "input-file", true, "入力ファイルを指定する。");
+			opt.setArgs(1);
+			opt.setArgName("入力ファイル");
+			OPTIONS.addOption(opt);
+		}
+
+		{
+			Option opt = new Option("uri", "input-uri", true, "入力URIを指定する。");
+			opt.setArgs(1);
+			opt.setArgName("入力URI");
+			OPTIONS.addOption(opt);
 		}
 
 		{
@@ -113,7 +115,8 @@ public final class Main {
 			// always threw MissingArgumentException (fixed 2026-07-30).
 			opt.setArgs(Option.UNLIMITED_VALUES);
 			opt.setArgName("プロパティ名=値");
-			opt.setValueSeparator('=');
+			// No value separator here: with '=' the parser cuts a value at every '=', those inside the property
+			// value (a data: URI, a query string) included. readProperties cuts each value at its first '='.
 			OPTIONS.addOption(opt);
 		}
 
@@ -259,15 +262,12 @@ public final class Main {
 			}
 		}
 		if (line.hasOption("p")) {
-			String[] values = line.getOptionValues("p");
-			if (values.length % 2 != 0) {
-				// A -p value without '=' breaks the pairing. Do not silently continue.
-				System.err.println("-p はプロパティ名=値 の形式で指定してください: " + values[values.length - 1]);
+			String nameOnly = readProperties(line.getOptionValues("p"), props);
+			if (nameOnly != null) {
+				// A -p value without '=' and with nothing after it. Do not silently continue.
+				System.err.println("-p はプロパティ名=値 の形式で指定してください: " + nameOnly);
 				System.exit(1);
 				return;
-			}
-			for (int i = 0; i < values.length; i += 2) {
-				props.setProperty(values[i], values[i + 1]);
 			}
 		}
 		if ("application/vnd.copper.paged-svg".equals(props.getProperty("output.type"))
@@ -321,7 +321,13 @@ public final class Main {
 		try (CTISession session = CTIDriverManager.getSession(serverURI, user, password)) {
 			if (sv) {
 				try (InputStream in = session.getServerInfo(URI.create("http://www.cssj.jp/ns/ctip/version"))) {
-					DocumentBuilder builder = DocumentBuilderFactory.newInstance().newDocumentBuilder();
+					// The answer comes from the server named on the command line: no DOCTYPE, no external entities
+					DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+					factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+					factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+					factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+					factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+					DocumentBuilder builder = factory.newDocumentBuilder();
 					Document doc = builder.parse(in);
 					{
 						Element e = (Element) doc.getElementsByTagName("long-version").item(0);
@@ -362,6 +368,28 @@ public final class Main {
 			System.exit(1);
 			return;
 		}
+	}
+
+	/**
+	 * Reads the values of {@code -p} into {@code props}. A value is {@code name=value} and is cut at its first
+	 * {@code '='}: the rest, further {@code '='} included, is the property value. A value without {@code '='} is a
+	 * name whose property value is the next value as a whole ({@code -pname=value} arrives as these two values).
+	 *
+	 * @return the name that no value follows, or {@code null} when every value was read.
+	 */
+	static String readProperties(String[] values, Properties props) {
+		for (int i = 0; i < values.length; ++i) {
+			String value = values[i];
+			int equals = value.indexOf('=');
+			if (equals != -1) {
+				props.setProperty(value.substring(0, equals), value.substring(equals + 1));
+			} else if (i + 1 < values.length) {
+				props.setProperty(value, values[++i]);
+			} else {
+				return value;
+			}
+		}
+		return null;
 	}
 
 	/** Remembers whether an error or a fatal error was reported. */

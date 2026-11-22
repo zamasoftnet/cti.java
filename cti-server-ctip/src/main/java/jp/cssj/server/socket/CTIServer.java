@@ -10,7 +10,7 @@ import java.net.BindException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.net.SocketException;
+import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.util.Properties;
 import java.util.Set;
@@ -42,6 +42,15 @@ public class CTIServer {
 	private static final Logger ACCESS = Logger.getLogger("jp.cssj.copper.access");
 
 	private static final long FORCED_SHUTDOWN_TIMEOUT_SECONDS = 5;
+
+	/**
+	 * Longest first line (the protocol identification) accepted, in bytes. The line is read before the client is
+	 * authenticated, so it must not be buffered without a limit.
+	 */
+	static final int MAX_PROTOCOL_LINE_LENGTH = 1024;
+
+	/** Pause between a failed accept and the next one, in milliseconds. */
+	private static final long ACCEPT_RETRY_PAUSE = 200L;
 
 	private ProtocolHandler[] handlers = null;
 
@@ -131,19 +140,47 @@ public class CTIServer {
 		}
 	}
 
+	/** Accepts the next connection. Separate so that a test can make an accept fail. */
+	Socket acceptConnection(ServerSocket serverSocket) throws IOException {
+		return serverSocket.accept();
+	}
+
 	private void accept(ServerSocket serverSocket) {
-		try {
-			while (this.running) {
-				Socket socket = serverSocket.accept();
-				socket.setSoTimeout(this.timeout);
-				if (this.acquirePermit(socket)) {
-					this.startConnection(socket);
+		boolean failing = false;
+		while (this.running && !serverSocket.isClosed()) {
+			final Socket socket;
+			try {
+				socket = this.acceptConnection(serverSocket);
+			} catch (IOException | RuntimeException e) {
+				if (!this.running || serverSocket.isClosed()) {
+					LOG.log(Level.FINE, "ソケットがクローズされました", e);
+					break;
 				}
+				// A failed accept does not end the listener: the process can be out of file descriptors for a
+				// moment, and the connections waiting in the backlog are served once accept works again. Only the
+				// first failure in a row is a warning, so that a long shortage does not fill the log.
+				LOG.log(failing ? Level.FINE : Level.WARNING, "接続を受け付けられませんでした。再試行します", e);
+				failing = true;
+				try {
+					Thread.sleep(ACCEPT_RETRY_PAUSE);
+				} catch (InterruptedException interrupted) {
+					Thread.currentThread().interrupt();
+					break;
+				}
+				continue;
 			}
-		} catch (SocketException e) {
-			LOG.log(Level.FINE, "ソケットがクローズされました", e);
-		} catch (Exception e) {
-			LOG.log(Level.SEVERE, "予期しないエラーです", e);
+			failing = false;
+			try {
+				socket.setSoTimeout(this.timeout);
+			} catch (IOException | RuntimeException e) {
+				// The connection is gone already: the listener goes on to the next one
+				LOG.log(Level.FINE, "接続のタイムアウトを設定できませんでした", e);
+				this.closeSocket(socket);
+				continue;
+			}
+			if (this.acquirePermit(socket)) {
+				this.startConnection(socket);
+			}
 		}
 	}
 
@@ -206,6 +243,9 @@ public class CTIServer {
 
 			StringBuilder buff = new StringBuilder();
 			for (int b = in.read(); b != -1 && b != '\n'; b = in.read()) {
+				if (buff.length() >= MAX_PROTOCOL_LINE_LENGTH) {
+					throw new IOException("Protocol line too long");
+				}
 				buff.append((char) b);
 			}
 			String firstLine = buff.toString();
@@ -272,17 +312,19 @@ public class CTIServer {
 
 		if (this.tlsPort != -1) {
 			try {
-				KeyStore keyStore = KeyStore.getInstance("JKS");
-				keyStore.load(new FileInputStream(this.keyStore), this.keyPassword.toCharArray());
-				KeyManagerFactory kmf = KeyManagerFactory.getInstance("SunX509");
-				kmf.init(keyStore, this.keyStorePassword.toCharArray());
-				SSLContext sslCtxt = SSLContext.getInstance("TLS");
-				sslCtxt.init(kmf.getKeyManagers(), null, null);
-				ServerSocketFactory ssf = sslCtxt.getServerSocketFactory();
-				this.tlsServerSocket = ssf.createServerSocket(this.tlsPort, this.backlog);
-			} catch (Exception e) {
-				LOG.warning("TLS の設定が不正です");
-				e.printStackTrace();
+				this.tlsServerSocket = this.createTlsServerSocket();
+			} catch (IOException | RuntimeException e) {
+				// The TLS listener was asked for: a server without it must not come up as if all were well. No
+				// thread has been started yet; the plain listener opened above is given back.
+				if (this.serverSocket != null) {
+					try {
+						this.serverSocket.close();
+					} catch (IOException ignored) {
+						// The failure of the TLS listener is the one to report
+					}
+					this.serverSocket = null;
+				}
+				throw e;
 			}
 		}
 
@@ -301,8 +343,33 @@ public class CTIServer {
 	}
 
 	/**
+	 * Opens the TLS listener. The key store is opened with the key store password, and the key in it with the key
+	 * password.
+	 *
+	 * @throws BindException if the port is in use
+	 * @throws IOException   if the key store cannot be read, a password is wrong, or the listener cannot be opened
+	 */
+	private ServerSocket createTlsServerSocket() throws IOException {
+		final SSLContext sslCtxt;
+		try {
+			KeyStore keyStore = KeyStore.getInstance("JKS");
+			try (InputStream in = new FileInputStream(this.keyStore)) {
+				keyStore.load(in, this.keyStorePassword.toCharArray());
+			}
+			KeyManagerFactory kmf = KeyManagerFactory.getInstance("SunX509");
+			kmf.init(keyStore, this.keyPassword.toCharArray());
+			sslCtxt = SSLContext.getInstance("TLS");
+			sslCtxt.init(kmf.getKeyManagers(), null, null);
+		} catch (IOException | GeneralSecurityException e) {
+			throw new IOException("TLS の設定が不正です (" + this.keyStore + "): " + e.getMessage(), e);
+		}
+		ServerSocketFactory ssf = sslCtxt.getServerSocketFactory();
+		return ssf.createServerSocket(this.tlsPort, this.backlog);
+	}
+
+	/**
 	 * Stops the server.
-	 * 
+	 *
 	 */
 	public synchronized void shutdown() {
 		if (!this.running) {

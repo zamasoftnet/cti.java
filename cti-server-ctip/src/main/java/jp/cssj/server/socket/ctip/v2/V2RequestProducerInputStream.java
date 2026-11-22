@@ -2,6 +2,7 @@ package jp.cssj.server.socket.ctip.v2;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.concurrent.locks.ReentrantLock;
 
 import jp.cssj.cti2.progress.Progressive;
 import jp.cssj.driver.ctip.v2.V2ClientPackets;
@@ -43,6 +44,13 @@ public class V2RequestProducerInputStream extends InputStream implements Progres
 	 */
 	private boolean ended = false;
 
+	/**
+	 * Serializes the readers of this input and {@link #drain()}. A lock, not the monitor of the stream: a read waits
+	 * for the client's next packet, and a virtual thread that waits while it holds a monitor keeps its carrier thread
+	 * (Java 21).
+	 */
+	private final ReentrantLock lock = new ReentrantLock();
+
 	public V2RequestProducerInputStream(V2RequestProducer producer) {
 		this(producer, null);
 	}
@@ -75,22 +83,27 @@ public class V2RequestProducerInputStream extends InputStream implements Progres
 	 *         without EOF. Leave that packet at the current position (the client is not waiting for this input's
 	 *         terminal response).
 	 */
-	public synchronized boolean drain() throws IOException {
-		this.drained = true;
-		if (this.ended) {
-			return true;
-		}
-		for (;;) {
-			switch (this.request.getType()) {
-			case V2ClientPackets.EOF:
+	public boolean drain() throws IOException {
+		this.lock.lock();
+		try {
+			this.drained = true;
+			if (this.ended) {
 				return true;
-			case V2ClientPackets.DATA:
-			case V2ClientPackets.ABORT:
-				this.request.next();
-				break;
-			default:
-				return false;
 			}
+			for (;;) {
+				switch (this.request.getType()) {
+				case V2ClientPackets.EOF:
+					return true;
+				case V2ClientPackets.DATA:
+				case V2ClientPackets.ABORT:
+					this.request.next();
+					break;
+				default:
+					return false;
+				}
+			}
+		} finally {
+			this.lock.unlock();
 		}
 	}
 
@@ -126,51 +139,66 @@ public class V2RequestProducerInputStream extends InputStream implements Progres
 		}
 	}
 
-	public synchronized int read() throws IOException {
-		if (!this.checkRequest()) {
-			return -1;
+	public int read() throws IOException {
+		this.lock.lock();
+		try {
+			if (!this.checkRequest()) {
+				return -1;
+			}
+			int read = this.request.read(this.buff, 0, 1);
+			if (read == 1) {
+				++this.progress;
+				return this.buff[0];
+			}
+			this.request.next();
+			if (!this.checkRequest()) {
+				return -1;
+			}
+			return this.read();
+		} finally {
+			this.lock.unlock();
 		}
-		int read = this.request.read(this.buff, 0, 1);
-		if (read == 1) {
-			++this.progress;
-			return this.buff[0];
-		}
-		this.request.next();
-		if (!this.checkRequest()) {
-			return -1;
-		}
-		return this.read();
 	}
 
-	public synchronized int read(byte[] b, int off, int len) throws IOException {
-		if (!this.checkRequest()) {
-			return -1;
+	public int read(byte[] b, int off, int len) throws IOException {
+		this.lock.lock();
+		try {
+			if (!this.checkRequest()) {
+				return -1;
+			}
+			int read = this.request.read(b, off, len);
+			if (read != -1) {
+				this.progress += read;
+				return read;
+			}
+			this.request.next();
+			if (!this.checkRequest()) {
+				return -1;
+			}
+			return this.read(b, off, len);
+		} finally {
+			this.lock.unlock();
 		}
-		int read = this.request.read(b, off, len);
-		if (read != -1) {
-			this.progress += read;
-			return read;
-		}
-		this.request.next();
-		if (!this.checkRequest()) {
-			return -1;
-		}
-		return this.read(b, off, len);
 	}
 
-	public synchronized int read(byte[] b) throws IOException {
-		if (!this.checkRequest()) {
-			return -1;
+	public int read(byte[] b) throws IOException {
+		this.lock.lock();
+		try {
+			if (!this.checkRequest()) {
+				return -1;
+			}
+			int read = this.request.read(b, 0, b.length);
+			if (read != -1) {
+				this.progress += read;
+				return read;
+			}
+			this.request.next();
+			if (!this.checkRequest()) {
+				return -1;
+			}
+			return this.read(b, 0, b.length);
+		} finally {
+			this.lock.unlock();
 		}
-		int read = this.request.read(b, 0, b.length);
-		if (read != -1) {
-			this.progress += read;
-			return read;
-		}
-		this.request.next();
-		if (!this.checkRequest()) {
-			return -1;
-		}
-		return this.read(b, 0, b.length);
 	}
 }

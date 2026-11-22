@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -134,6 +135,46 @@ class CTIServerTest {
 		}
 	}
 
+	/**
+	 * The first line arrives before the client is identified: a line beyond the limit ends the connection, and is not
+	 * buffered whole and offered to the protocol handlers.
+	 */
+	@Test
+	void overlongFirstLineIsRefusedBeforeItReachesAHandler() throws Exception {
+		LineRecordingProtocolHandler handler = new LineRecordingProtocolHandler();
+		StartedServer startedServer = startServer(1, handler, null);
+		CTIServer server = startedServer.server;
+
+		try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), startedServer.port)) {
+			socket.setSoTimeout(5000);
+			byte[] line = new byte[CTIServer.MAX_PROTOCOL_LINE_LENGTH + 64 * 1024];
+			java.util.Arrays.fill(line, (byte) 'x');
+			line[line.length - 1] = '\n';
+			try {
+				OutputStream out = socket.getOutputStream();
+				out.write(line);
+				out.flush();
+			} catch (IOException e) {
+				// The server may close the connection before everything is sent.
+			}
+			assertTrue(closedByServer(socket), "the connection should be closed");
+			assertEquals(0, handler.longest.get(), "an overlong first line reached a protocol handler");
+		} finally {
+			server.shutdown();
+		}
+	}
+
+	private static boolean closedByServer(Socket socket) {
+		try {
+			return socket.getInputStream().read() == -1;
+		} catch (SocketTimeoutException e) {
+			return false;
+		} catch (IOException e) {
+			// Reset: the server closed the connection with input still unread.
+			return true;
+		}
+	}
+
 	private static StartedServer startServer(int maxThreads, ProcessorControl control) throws IOException {
 		return startServer(maxThreads, control, null);
 	}
@@ -255,6 +296,20 @@ class CTIServerTest {
 
 		public void close() throws IOException {
 			// Socket ownership stays with CTIServer.
+		}
+	}
+
+	/** Accepts no protocol, and records the length of the longest first line it was offered. */
+	private static final class LineRecordingProtocolHandler implements ProtocolHandler {
+		final AtomicInteger longest = new AtomicInteger();
+
+		public boolean accepts(String firstLine) {
+			this.longest.accumulateAndGet(firstLine.length(), Math::max);
+			return false;
+		}
+
+		public ProtocolProcessor newProcesor() {
+			throw new IllegalStateException();
 		}
 	}
 

@@ -16,6 +16,9 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 import javax.servlet.ServletException;
 import javax.servlet.http.HttpServletRequest;
@@ -55,12 +58,31 @@ import org.apache.commons.io.IOUtils;
  * @version $Id: RestSession.java 1635 2023-04-03 08:16:41Z miyabe $
  */
 public class RestSession {
+	private static final Logger LOG = Logger.getLogger(RestSession.class.getName());
+
+	/**
+	 * How long a reset or a close of the session waits for the conversion it has aborted to end, in milliseconds.
+	 */
+	static final long STOP_WAIT = 10000L;
+
 	private final CTISession session;
 	public final long timeout;
 	private final Messages messages;
 	private final SourceResolver resolver;
 	private volatile long accessed = System.currentTimeMillis();
+	/** The conversion task of the session. Made on first use ({@link #reserve}) and kept from then on. */
 	private volatile TranscodeTask transcode = null;
+	/** A request is waiting for the conversion that is running (a synchronous conversion): the session is in use. */
+	private volatile boolean synchronous = false;
+	/** The session has been closed: nothing starts on it any more. Guarded by the session's lock. */
+	private boolean closed = false;
+	/**
+	 * The session was closed while it was reserved, and the close did not see the end of that run: the run disposes
+	 * of the session when it ends ({@link TranscodeTask#end}). Guarded by the session's lock.
+	 */
+	private boolean disposeAtEnd = false;
+	/** What the session holds has been released, or is being released. Guarded by the session's lock. */
+	private boolean disposed = false;
 
 	/**
 	 * Messages already received.
@@ -132,9 +154,12 @@ public class RestSession {
 		private Map<URI, File> uriToResult = null;
 		/** Map from URIs to result SourceMetadata. */
 		private Map<URI, SourceMetadata> uriToSourceMetadata = null;
+		/**
+		 * The session is reserved: a conversion is running, or a reset is under way ({@link #beginReset}). Written
+		 * under the session's lock.
+		 */
 		private volatile boolean transcoding = false;
 		private Throwable ex = null;
-		private Thread th = null;
 		/**
 		 * Concurrent conversion permit (2026-10-03). Returned when conversion ends in non-continuous mode,
 		 * or on join, reset, or close in continuous mode.
@@ -147,6 +172,8 @@ public class RestSession {
 		private int errorsAtStart = 0;
 		/** Results closed after an error notification (discarded as partial output on failure). */
 		private java.util.Set<URI> resultsAfterError = null;
+		/** Copies of uploaded resources handed to the conversion and not released yet. */
+		private final java.util.Set<SpooledSource> spooled = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
 		/**
 		 * Reserves this session for conversion and acquires a concurrent conversion permit before touching input
@@ -156,6 +183,9 @@ public class RestSession {
 		 */
 		void begin(final boolean continuous) throws ConversionRefusedException {
 			synchronized (RestSession.this) {
+				if (RestSession.this.closed) {
+					throw new ConversionRefusedException(RestServlet.ERROR_NO_SESSION, null);
+				}
 				if (this.transcoding) {
 					throw new ConversionRefusedException(RestServlet.ERROR_SESSION_BUSY, null);
 				}
@@ -168,18 +198,106 @@ public class RestSession {
 				}
 				this.continuous = continuous;
 				this.aborted = false;
+				// The failure and the progress of the previous conversion are not this one's: left in place, the failure
+				// was reported as the outcome of every later conversion of the session.
+				this.ex = null;
+				this.srcLength = -1L;
+				this.srcRead = -1L;
 				this.transcoding = true;
 			}
 		}
 
+		/**
+		 * Reserves the session for a reset, as {@link #begin} does for a conversion, so that no conversion starts
+		 * while the engine session is being reset. Waits for a conversion that is running, which the caller has
+		 * aborted, to end. Called with the session's lock held; {@link #end} gives the reservation back.
+		 *
+		 * @param wait the longest time to wait for the conversion, in milliseconds
+		 * @throws ConversionRefusedException if the conversion is still running after that time, or the session has
+		 *                                    been closed
+		 */
+		void beginReset(final long wait) throws ConversionRefusedException {
+			if (!this.awaitEnd(wait)) {
+				throw new ConversionRefusedException(RestServlet.ERROR_SESSION_BUSY, null);
+			}
+			if (RestSession.this.closed) {
+				throw new ConversionRefusedException(RestServlet.ERROR_NO_SESSION, null);
+			}
+			// A reset ends continuous mode: end() returns the permit
+			this.continuous = false;
+			this.transcoding = true;
+		}
+
+		/**
+		 * Waits until the session is no longer reserved, for at most {@code wait} milliseconds. Called with the
+		 * session's lock held; the lock is released while waiting.
+		 *
+		 * @return false if the session is still reserved
+		 */
+		boolean awaitEnd(final long wait) {
+			final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(wait);
+			while (this.transcoding) {
+				final long remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+				if (remaining <= 0L) {
+					break;
+				}
+				try {
+					RestSession.this.wait(remaining);
+				} catch (InterruptedException e) {
+					Thread.currentThread().interrupt();
+					break;
+				}
+			}
+			return !this.transcoding;
+		}
+
 		/** Cleans up after failure following {@link #begin}, before conversion starts. */
 		void abandon() {
+			// The main document may already have been handed over in a temporary file
+			this.cleanupSourceFile();
+			this.end();
+		}
+
+		/**
+		 * Ends the run that {@link #begin} started: marks the session idle and, unless the mode is continuous, returns
+		 * the permit, in one step under the session's lock. In two steps, a conversion that began in between took over
+		 * the permit that this run then returned, and ran outside the limit.
+		 *
+		 * <p>
+		 * If the session was closed during the run and the close could not wait for its end, the session is disposed
+		 * of here, now that nothing runs on it any more.
+		 * </p>
+		 */
+		private void end() {
+			final boolean dispose;
 			synchronized (RestSession.this) {
 				this.transcoding = false;
+				if (!this.continuous && this.permit != null) {
+					this.permit.close();
+					this.permit = null;
+				}
+				dispose = RestSession.this.disposeAtEnd && !RestSession.this.disposed;
+				if (dispose) {
+					RestSession.this.disposed = true;
+				}
 				RestSession.this.notifyAll();
 			}
-			if (!this.continuous) {
-				this.releasePermit();
+			if (dispose) {
+				try {
+					RestSession.this.dispose();
+				} catch (IOException | RuntimeException e) {
+					LOG.log(Level.WARNING, "The closed session could not be disposed of.", e);
+				}
+			}
+		}
+
+		/** Forgets the previous conversion: its results, its failure and its progress (a reset of the session). */
+		void clear() {
+			synchronized (RestSession.this) {
+				this.deleteResults();
+				this.ex = null;
+				this.srcLength = -1L;
+				this.srcRead = -1L;
 			}
 		}
 
@@ -192,6 +310,16 @@ public class RestSession {
 			}
 			if (p != null) {
 				p.close();
+			}
+		}
+
+		/** Returns the permit unless a conversion is running (the end of continuous mode). */
+		void releasePermitIfIdle() {
+			synchronized (RestSession.this) {
+				if (!this.transcoding && this.permit != null) {
+					this.permit.close();
+					this.permit = null;
+				}
 			}
 		}
 
@@ -271,12 +399,46 @@ public class RestSession {
 			}
 		}
 
+		/** Whether the conversion is waiting for the client to send this resource. */
+		synchronized boolean isWaitingFor(final URI uri) {
+			return uri.equals(this.requiredResource);
+		}
+
+		/**
+		 * Hands the conversion the resource it is waiting for. The conversion owns the copy from here on and closes it
+		 * in {@link #release}.
+		 *
+		 * @return false if the conversion is not, or no longer, waiting for it
+		 */
+		synchronized boolean offer(final SpooledSource source) {
+			if (this.resolvedResource != null || !source.getURI().equals(this.requiredResource)) {
+				return false;
+			}
+			this.spooled.add(source);
+			this.resolvedResource = source;
+			this.notify();
+			return true;
+		}
+
 		public void release(Source source) {
+			this.spooled.remove(source);
 			try {
 				((StreamSource) source).close();
 			} catch (IOException e) {
 				throw new RuntimeException(e);
 			}
+		}
+
+		/** Closes the uploaded resources that the conversion did not release. */
+		private void closeSpooled() {
+			for (final SpooledSource source : this.spooled) {
+				try {
+					source.close();
+				} catch (IOException e) {
+					// The file is deleted even if its stream cannot be closed
+				}
+			}
+			this.spooled.clear();
 		}
 
 		public void transcode(final HttpServletRequest req, final HttpServletResponse res, boolean async,
@@ -288,7 +450,7 @@ public class RestSession {
 					RestSession.this.session.setSourceResolver(RestSession.this.resolver);
 				}
 				RestSession.this.session.setContinuous(continuous);
-			} catch (RuntimeException | Error e) {
+			} catch (IOException | RuntimeException | Error e) {
 				this.abandon();
 				throw e;
 			}
@@ -296,9 +458,8 @@ public class RestSession {
 			// begin() has already reserved the session and acquired a concurrent conversion permit (2026-10-03).
 			if (async) {
 				try {
-					this.th = Thread.ofVirtual().name(RestServlet.class.getName()).start(this);
+					Thread.ofVirtual().name(RestServlet.class.getName()).start(this);
 				} catch (RuntimeException | Error e) {
-					this.th = null;
 					this.abandon();
 					throw e;
 				}
@@ -407,8 +568,12 @@ public class RestSession {
 		 */
 		private void syncTranscode(final HttpServletResponse res)
 				throws ServletException, IOException, TranscoderException {
-			final File spool = File.createTempFile("copper-rest-sync-", ".dat");
+			File spool = null;
+			// The request waits for this conversion: the session does not expire under it, however long it takes
+			RestSession.this.synchronous = true;
 			try {
+				// Inside the guard: a failure here, too, must end the reservation made by begin() and return the permit.
+				spool = RestSession.this.createSpoolFile();
 				RestSession.this.session.setProgressListener(this);
 				// Retrieve only one result
 				SpooledResults results = new SpooledResults(spool);
@@ -425,17 +590,14 @@ public class RestSession {
 				throw e;
 			} finally {
 				this.cleanupSourceFile();
-				this.transcoding = false;
 				// Always delete the temporary file, whether conversion succeeds or fails.
-				if (!spool.delete()) {
+				if (spool != null && !spool.delete()) {
 					spool.deleteOnExit();
 				}
-				synchronized (RestSession.this) {
-					RestSession.this.notifyAll();
-				}
-				if (!this.continuous) {
-					this.releasePermit();
-				}
+				// The idle time of the session counts from the end of the conversion, not from its request
+				RestSession.this.accessed = System.currentTimeMillis();
+				RestSession.this.synchronous = false;
+				this.end();
 			}
 		}
 
@@ -444,10 +606,14 @@ public class RestSession {
 		 */
 		public void run() {
 			try {
-				this.resultList = new ArrayList<>();
-				this.uriToResult = new HashMap<>();
-				this.uriToSourceMetadata = new HashMap<>();
-				this.resultsAfterError = new java.util.HashSet<>();
+				synchronized (RestSession.this) {
+					// The registry of the previous conversion is replaced: its result files go with it.
+					this.deleteResults();
+					this.resultList = new ArrayList<>();
+					this.uriToResult = new HashMap<>();
+					this.uriToSourceMetadata = new HashMap<>();
+					this.resultsAfterError = new java.util.HashSet<>();
+				}
 				this.errorsAtStart = RestSession.this.errorMessages.get();
 				Results results = new Results() {
 					public boolean hasNext() {
@@ -456,14 +622,14 @@ public class RestSession {
 
 					public FragmentedOutput nextBuilder(final SourceMetadata metaSource) throws IOException {
 						final URI uri = metaSource.getURI();
-						final File file = File.createTempFile("copper-rest-result-", ".dat");
+						final File file = RestSession.createTempFile("copper-rest-result-", ".dat");
 						FragmentedOutput builder = new FileFragmentedOutput(file) {
 							public void close() throws IOException {
 								super.close();
 								File resultFile = null;
 								try {
 									if (file.length() > 0L) {
-										resultFile = File.createTempFile("copper-rest-result-stable-", ".dat");
+										resultFile = RestSession.createTempFile("copper-rest-result-stable-", ".dat");
 										Files.move(file.toPath(), resultFile.toPath(),
 												java.nio.file.StandardCopyOption.REPLACE_EXISTING);
 									}
@@ -514,28 +680,20 @@ public class RestSession {
 				}
 			} catch (TranscoderException e) {
 				if (e.getState() == TranscoderException.STATE_BROKEN) {
-					this.th = null;
 					this.discardFailedResults();
 				}
 				this.ex = e;
 			} catch (IOException e) {
-				this.th = null;
 				this.discardFailedResults();
 				this.ex = e;
 			} catch (Throwable e) {
-				this.th = null;
 				this.discardFailedResults();
 				this.ex = e;
 			} finally {
 				this.cleanupSourceFile();
-				this.transcoding = false;
-				synchronized (RestSession.this) {
-					RestSession.this.notifyAll();
-				}
+				this.closeSpooled();
 				// The engine returns only after joining the conversion thread, so the permit can be returned here.
-				if (!this.continuous) {
-					this.releasePermit();
-				}
+				this.end();
 			}
 		}
 
@@ -558,7 +716,7 @@ public class RestSession {
 			}
 			synchronized (RestSession.this) {
 				if (RestSession.this.errorMessages.get() <= this.errorsAtStart) {
-					this.dispose();
+					this.deleteResults();
 					return;
 				}
 				for (final URI uri : this.resultsAfterError) {
@@ -573,14 +731,19 @@ public class RestSession {
 			}
 		}
 
-		public void dispose() {
-			if (this.th != null) {
-				try {
-					this.th.join();
-				} catch (InterruptedException e) {
-					// ignore;
-				}
+		/**
+		 * Releases what the task holds for a session that is being disposed of: the result files and the permit.
+		 * Called when no conversion is running.
+		 */
+		void discard() {
+			synchronized (RestSession.this) {
+				this.deleteResults();
 			}
+			this.releasePermit();
+		}
+
+		/** Deletes the registered result files and forgets them. */
+		private void deleteResults() {
 			if (this.uriToResult != null) {
 				for (File file : this.uriToResult.values()) {
 					file.delete();
@@ -622,14 +785,88 @@ public class RestSession {
 		this.timeout = timeout;
 	}
 
+	/**
+	 * Creates a temporary file for an uploaded document, an uploaded resource or a result. Where the file system has
+	 * owner permissions the file is readable and writable by the owner only, whatever the umask of the process:
+	 * {@link File#createTempFile(String, String)} left it readable by every local user under a common umask.
+	 */
+	static File createTempFile(final String prefix, final String suffix) throws IOException {
+		return Files.createTempFile(prefix, suffix).toFile();
+	}
+
+	/** Creates the temporary file that receives the output of a synchronous conversion. */
+	File createSpoolFile() throws IOException {
+		return createTempFile("copper-rest-sync-", ".dat");
+	}
+
+	/**
+	 * A copy of an uploaded resource in a temporary file. The conversion reads the resource it was waiting for after the
+	 * request that uploaded it has ended, when the request's own stream can no longer be read. Closing the source
+	 * deletes the file.
+	 */
+	private static final class SpooledSource extends StreamSource {
+		private final File file;
+		private final InputStream in;
+
+		private SpooledSource(final Source source, final File file, final InputStream in) throws IOException {
+			super(source.getURI(), in, source.getMimeType(), source.getEncoding(), file.length());
+			this.file = file;
+			this.in = in;
+		}
+
+		static SpooledSource copyOf(final Source source) throws IOException {
+			final File file = RestSession.createTempFile("copper-rest-resource-", ".dat");
+			try {
+				Files.copy(source.getInputStream(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+				final InputStream in = new FileInputStream(file);
+				try {
+					return new SpooledSource(source, file, in);
+				} catch (IOException | RuntimeException e) {
+					in.close();
+					throw e;
+				}
+			} catch (IOException | RuntimeException e) {
+				file.delete();
+				throw e;
+			}
+		}
+
+		@Override
+		public void close() throws IOException {
+			try {
+				this.in.close();
+			} finally {
+				this.file.delete();
+			}
+		}
+	}
+
+	/**
+	 * Returns the session's conversion task, reserved for a new conversion ({@link TranscodeTask#begin}). The task is
+	 * created and reserved under the session's lock: two first requests on a session each made a task of their own, and
+	 * both conversions ran on the one engine session.
+	 */
+	private TranscodeTask reserve(final boolean continuous) throws ConversionRefusedException {
+		synchronized (this) {
+			TranscodeTask task = this.transcode;
+			if (task == null) {
+				task = new TranscodeTask();
+				this.transcode = task;
+			}
+			task.begin(continuous);
+			return task;
+		}
+	}
+
 	private void resource(SourceMetadata metaSource, byte[] data) throws IOException {
-		if (this.transcode != null) {
-			synchronized (this.transcode) {
-				if (metaSource.getURI().equals(this.transcode.requiredResource)) {
-					this.transcode.resolvedResource = new StreamSource(metaSource.getURI(),
+		final TranscodeTask transcode = this.transcode;
+		if (transcode != null) {
+			synchronized (transcode) {
+				if (metaSource.getURI().equals(transcode.requiredResource)) {
+					transcode.resolvedResource = new StreamSource(metaSource.getURI(),
 							new ByteArrayInputStream(data), metaSource.getMimeType(), metaSource.getEncoding(),
 							data.length);
-					this.transcode.notify();
+					transcode.notify();
 					return;
 				}
 			}
@@ -652,29 +889,37 @@ public class RestSession {
 	 * @return true if the URI matches the currently requested resource and the request is withdrawn.
 	 */
 	private boolean resourceNotFound(final URI uri) {
-		if (this.transcode == null) {
+		final TranscodeTask transcode = this.transcode;
+		if (transcode == null) {
 			return false;
 		}
-		synchronized (this.transcode) {
-			final URI required = this.transcode.requiredResource;
+		synchronized (transcode) {
+			final URI required = transcode.requiredResource;
 			if (required == null || (uri != null && !required.equals(uri))) {
 				return false;
 			}
-			this.transcode.requiredResource = null;
-			this.transcode.notify();
+			transcode.requiredResource = null;
+			transcode.notify();
 			return true;
 		}
 	}
 
 	private void resource(Source source) throws IOException {
-		if (this.transcode != null) {
-			synchronized (this.transcode) {
-				if (source.getURI().equals(this.transcode.requiredResource)) {
-					this.transcode.resolvedResource = source;
-					this.transcode.notify();
-					return;
-				}
+		final TranscodeTask transcode = this.transcode;
+		if (transcode != null && transcode.isWaitingFor(source.getURI())) {
+			// The conversion thread reads the resource after this request has ended, so it gets a copy, not the
+			// request's stream. The copy is made outside the task's lock.
+			final SpooledSource copy = SpooledSource.copyOf(source);
+			if (transcode.offer(copy)) {
+				return;
 			}
+			// The conversion stopped waiting meanwhile: the resource is stored like one sent ahead of its use.
+			try {
+				this.session.resource(copy);
+			} finally {
+				copy.close();
+			}
+			return;
 		}
 		this.session.resource(source);
 	}
@@ -706,7 +951,18 @@ public class RestSession {
 	 * @return
 	 */
 	long getAccessed() {
-		return this.accessed;
+		// A session is in use, not idle, while a request waits for its conversion
+		return this.synchronous ? System.currentTimeMillis() : this.accessed;
+	}
+
+	/**
+	 * Notes a resource URI that could not be parsed, for a session that keeps its messages. A session made for one
+	 * request keeps none.
+	 */
+	private void badResourceURI(final String uri) {
+		if (this.messages != null) {
+			this.messages.message(CTIMessageCodes.WARN_BAD_RESOURCE_URI, new String[] { uri }, null);
+		}
 	}
 
 	void info(final HttpServletRequest req, final HttpServletResponse res)
@@ -793,7 +1049,7 @@ public class RestSession {
 				try {
 					missing = URIHelper.create(RestServlet.CHARSET, uri);
 				} catch (URISyntaxException e) {
-					this.messages.message(CTIMessageCodes.WARN_BAD_RESOURCE_URI, new String[] { uri }, null);
+					this.badResourceURI(uri);
 				}
 			}
 			this.resourceNotFound(missing);
@@ -821,8 +1077,7 @@ public class RestSession {
 							try {
 								rsrcURI = URIHelper.create(RestServlet.CHARSET, uri);
 							} catch (URISyntaxException e) {
-								this.messages.message(CTIMessageCodes.WARN_BAD_RESOURCE_URI, new String[] { uri },
-										null);
+								this.badResourceURI(uri);
 								rsrcURI = URIHelper.CURRENT_URI;
 							}
 						}
@@ -874,7 +1129,7 @@ public class RestSession {
 					try {
 						rsrcURI = URIHelper.create(RestServlet.CHARSET, uri);
 					} catch (URISyntaxException e) {
-						this.messages.message(CTIMessageCodes.WARN_BAD_RESOURCE_URI, new String[] { uri }, null);
+						this.badResourceURI(uri);
 						rsrcURI = URIHelper.CURRENT_URI;
 					}
 					try (InputStream in = item.openStream()) {
@@ -912,7 +1167,7 @@ public class RestSession {
 				try {
 					rsrcURI = URIHelper.create(RestServlet.CHARSET, uri);
 				} catch (URISyntaxException e) {
-					this.messages.message(CTIMessageCodes.WARN_BAD_RESOURCE_URI, new String[] { uri }, null);
+					this.badResourceURI(uri);
 					rsrcURI = URIHelper.CURRENT_URI;
 				}
 			}
@@ -980,8 +1235,7 @@ public class RestSession {
 								try {
 									rsrcURI = URIHelper.create(RestServlet.CHARSET, uri);
 								} catch (URISyntaxException e) {
-									this.messages.message(CTIMessageCodes.WARN_BAD_RESOURCE_URI,
-											new String[] { uri }, null);
+									this.badResourceURI(uri);
 									rsrcURI = URIHelper.CURRENT_URI;
 								}
 							}
@@ -1004,8 +1258,7 @@ public class RestSession {
 								try {
 									rsrcURI = URIHelper.create(RestServlet.CHARSET, uri);
 								} catch (URISyntaxException e) {
-									this.messages.message(CTIMessageCodes.WARN_BAD_RESOURCE_URI,
-											new String[] { uri }, null);
+									this.badResourceURI(uri);
 									rsrcURI = URIHelper.CURRENT_URI;
 								}
 							}
@@ -1052,8 +1305,7 @@ public class RestSession {
 							try {
 								rsrcURI = URIHelper.create(RestServlet.CHARSET, uri);
 							} catch (URISyntaxException e) {
-								this.messages.message(CTIMessageCodes.WARN_BAD_RESOURCE_URI,
-										new String[] { uri }, null);
+								this.badResourceURI(uri);
 								rsrcURI = URIHelper.CURRENT_URI;
 							}
 						}
@@ -1061,7 +1313,7 @@ public class RestSession {
 							if (mainSource != null) {
 								throw new ServletException("Duplicate rest.main part");
 							}
-							mainSourceFile = File.createTempFile("copper-rest-main-", ".dat");
+							mainSourceFile = createTempFile("copper-rest-main-", ".dat");
 							try (InputStream in = item.openStream()) {
 								Files.copy(in, mainSourceFile.toPath(),
 										java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -1085,23 +1337,17 @@ public class RestSession {
 				continuous = false;
 			}
 			if (mainSource != null) {
-				if (this.transcode == null) {
-					this.transcode = new TranscodeTask();
-				}
-				this.transcode.begin(continuous);
-				this.transcode.setSource(mainSource, mainSourceFile);
+				final TranscodeTask task = this.reserve(continuous);
+				task.setSource(mainSource, mainSourceFile);
 				mainSourceTransferred = true;
-				this.transcode.transcode(req, res, async, resolverMode, continuous);
+				task.transcode(req, res, async, resolverMode, continuous);
 				return true;
 			}
 			if (mainURI != null) {
-				if (this.transcode == null) {
-					this.transcode = new TranscodeTask();
-				}
 				URI mainURIParsed = URIHelper.create(RestServlet.CHARSET, mainURI);
-				this.transcode.begin(continuous);
-				this.transcode.setSourceURI(mainURIParsed);
-				this.transcode.transcode(req, res, async, resolverMode, continuous);
+				final TranscodeTask task = this.reserve(continuous);
+				task.setSourceURI(mainURIParsed);
+				task.transcode(req, res, async, resolverMode, continuous);
 				return true;
 			}
 			if (!RestUtils.isForm(req)) {
@@ -1122,13 +1368,25 @@ public class RestSession {
 				}
 				URI rsrcURI = uri == null ? URIHelper.CURRENT_URI
 						: URIHelper.create(RestServlet.CHARSET, uri);
-				Source source = new StreamSource(rsrcURI, req.getInputStream(), mimeType, encoding, length);
-				if (this.transcode == null) {
-					this.transcode = new TranscodeTask();
+				final TranscodeTask task = this.reserve(continuous);
+				final Source source;
+				try {
+					if (async) {
+						// The conversion outlives this request: it reads a copy of the body, not the request's stream.
+						mainSourceFile = createTempFile("copper-rest-main-", ".dat");
+						Files.copy(req.getInputStream(), mainSourceFile.toPath(),
+								java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+						source = new FileSource(mainSourceFile, rsrcURI, mimeType, encoding);
+					} else {
+						source = new StreamSource(rsrcURI, req.getInputStream(), mimeType, encoding, length);
+					}
+				} catch (IOException | RuntimeException | Error e) {
+					task.abandon();
+					throw e;
 				}
-				this.transcode.begin(continuous);
-				this.transcode.setSource(source);
-				this.transcode.transcode(req, res, async, resolverMode, continuous);
+				task.setSource(source, mainSourceFile);
+				mainSourceTransferred = true;
+				task.transcode(req, res, async, resolverMode, continuous);
 				return true;
 			}
 			return false;
@@ -1140,17 +1398,18 @@ public class RestSession {
 	}
 	void noResource(HttpServletRequest req)
 			throws ServletException, IOException, TranscoderException, FileUploadException, URISyntaxException {
-		if (this.transcode != null) {
-			synchronized (this.transcode) {
+		final TranscodeTask transcode = this.transcode;
+		if (transcode != null) {
+			synchronized (transcode) {
 				RestRequest restReq = RestRequest.getRestRequest(req);
 				String uri = restReq.getParameter("rest.uri");
 				if (uri == null) {
 					uri = ".";
 				}
-				if (URIHelper.create(RestServlet.CHARSET, uri).equals(this.transcode.requiredResource)) {
-					this.transcode.requiredResource = null;
-					this.transcode.resolvedResource = null;
-					this.transcode.notify();
+				if (URIHelper.create(RestServlet.CHARSET, uri).equals(transcode.requiredResource)) {
+					transcode.requiredResource = null;
+					transcode.resolvedResource = null;
+					transcode.notify();
 					return;
 				}
 			}
@@ -1444,43 +1703,127 @@ public class RestSession {
 			this.session.join();
 		} finally {
 			// continuous mode ends here (2026-10-03).
-			if (this.transcode != null && !this.transcode.transcoding) {
-				this.transcode.releasePermit();
+			final TranscodeTask transcode = this.transcode;
+			if (transcode != null) {
+				transcode.releasePermitIfIdle();
 			}
 		}
 	}
 
 	/**
-	 * Resets the session.
-	 * 
+	 * Resets the session. A conversion that is running is aborted first, and the reset waits for it to end.
+	 *
 	 * @throws IOException
+	 * @throws ConversionRefusedException if the conversion has not ended in time. It has been aborted, so a later
+	 *                                    reset finds the session free.
 	 */
-	void reset() throws IOException {
+	void reset() throws IOException, ConversionRefusedException {
+		this.reset(STOP_WAIT);
+	}
+
+	/**
+	 * Resets the session, waiting at most {@code wait} milliseconds for a running conversion to end.
+	 *
+	 * <p>
+	 * The reset holds the same reservation as a conversion while it works on the engine session. It used to forget
+	 * the task of a conversion that was still running, and the next request started a second conversion on the same
+	 * engine session.
+	 * </p>
+	 */
+	void reset(final long wait) throws IOException, ConversionRefusedException {
 		this.accessed = System.currentTimeMillis();
-		this.disposeTranscode();
-		this.session.reset();
+		this.stopConversion();
+		final TranscodeTask task;
+		synchronized (this) {
+			if (this.transcode == null) {
+				this.transcode = new TranscodeTask();
+			}
+			task = this.transcode;
+			task.beginReset(wait);
+		}
+		try {
+			task.clear();
+			this.session.reset();
+		} finally {
+			task.end();
+		}
 	}
 
 	/**
 	 * Closes the session.
-	 * 
+	 *
 	 * @throws IOException
 	 */
 	void close() throws IOException {
-		this.disposeTranscode();
-		this.session.close();
+		this.close(STOP_WAIT);
 	}
 
 	/**
-	 * Cleans up conversion. If conversion is waiting for a client resource, ends that wait before waiting
-	 * for conversion to finish (previously, neither finished), then returns the permit (2026-10-03).
+	 * Closes the session: the one way a session ends, whether the client closes it, it expires, or the server stops.
+	 * A conversion that is running is aborted first. If it ends within {@code wait} milliseconds, the session is
+	 * disposed of before this method returns. Otherwise the conversion disposes of the session when it ends
+	 * ({@link TranscodeTask#end}), and this method returns without waiting any longer: the engine session is never
+	 * closed under a running conversion, and one conversion that is slow to stop holds up nobody else.
+	 *
+	 * <p>
+	 * It used to wait for the conversion without aborting it, for as long as the conversion took: the thread that
+	 * expires idle sessions stayed with the first such session, and no other session expired.
+	 * </p>
+	 *
+	 * @param wait how long to wait for a running conversion to end, in milliseconds; 0 not to wait at all
+	 * @throws IOException
 	 */
-	private void disposeTranscode() {
-		if (this.transcode != null) {
-			this.transcode.abortWaits();
-			this.transcode.dispose();
-			this.transcode.releasePermit();
-			this.transcode = null;
+	void close(final long wait) throws IOException {
+		synchronized (this) {
+			// From here on no conversion and no reset starts
+			this.closed = true;
+		}
+		this.stopConversion();
+		synchronized (this) {
+			final TranscodeTask task = this.transcode;
+			if (task != null && !task.awaitEnd(wait)) {
+				this.disposeAtEnd = true;
+				return;
+			}
+			if (this.disposed) {
+				return;
+			}
+			this.disposed = true;
+		}
+		this.dispose();
+	}
+
+	/**
+	 * Asks the conversion that is running, if any, to stop, without waiting for it: ends its wait for a resource
+	 * from the client and aborts it in the engine. Called without the session's lock.
+	 */
+	private void stopConversion() {
+		final TranscodeTask task = this.transcode;
+		if (task == null) {
+			return;
+		}
+		task.abortWaits();
+		if (task.transcoding) {
+			try {
+				this.session.abort(CTISession.ABORT_FORCE);
+			} catch (IOException | RuntimeException e) {
+				LOG.log(Level.WARNING, "The conversion could not be aborted.", e);
+			}
+		}
+	}
+
+	/**
+	 * Releases what the session holds: the result files, the permit and the engine session. Called once, by the
+	 * thread that set {@link #disposed}, when nothing runs on the session.
+	 */
+	private void dispose() throws IOException {
+		try {
+			final TranscodeTask task = this.transcode;
+			if (task != null) {
+				task.discard();
+			}
+		} finally {
+			this.session.close();
 		}
 	}
 

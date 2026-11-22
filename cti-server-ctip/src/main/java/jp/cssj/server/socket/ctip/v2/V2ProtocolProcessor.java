@@ -7,6 +7,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.io.Reader;
 import java.net.Socket;
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -71,6 +72,12 @@ public class V2ProtocolProcessor implements ResponseConsumer, ProtocolProcessor,
 	private V2RequestProducer request = null;
 
 	private ClientSourceResolver clientResolver = null;
+
+	/**
+	 * The resolver of a client-resource mode that has been switched off. It stays until the next reset or close, which
+	 * deletes the files it cached, and is taken up again if the mode is switched back on.
+	 */
+	private ClientSourceResolver idleClientResolver = null;
 
 	private final List<MessageFilter> messageFilters = new ArrayList<>();
 
@@ -202,6 +209,25 @@ public class V2ProtocolProcessor implements ResponseConsumer, ProtocolProcessor,
 		}
 	}
 
+	/** Longest authentication line accepted, in characters. */
+	static final int MAX_AUTH_LINE_LENGTH = 8192;
+
+	/**
+	 * Reads the authentication line. The client is not authenticated yet, so unlike
+	 * {@link BufferedReader#readLine()} this gives up beyond {@link #MAX_AUTH_LINE_LENGTH} characters instead of
+	 * buffering whatever is sent.
+	 */
+	private static String readAuthLine(final Reader reader) throws IOException {
+		final StringBuilder line = new StringBuilder();
+		for (int c = reader.read(); c != -1 && c != '\n' && c != '\r'; c = reader.read()) {
+			if (line.length() >= MAX_AUTH_LINE_LENGTH) {
+				throw new IOException("Authentication line too long");
+			}
+			line.append((char) c);
+		}
+		return line.toString();
+	}
+
 	public void process(Socket socket, InputStream in, OutputStream out, String firstLine) throws IOException {
 		this.in = in;
 		this.out = new DataOutputStream(out);
@@ -210,7 +236,7 @@ public class V2ProtocolProcessor implements ResponseConsumer, ProtocolProcessor,
 
 		// Before authentication
 		BufferedReader reader = new BufferedReader(new InputStreamReader(this.in, this.charset));
-		String line = reader.readLine();
+		String line = readAuthLine(reader);
 		int colon = line.indexOf(':');
 		if (colon == -1) {
 			throw new IOException("不正なリクエスト");
@@ -311,6 +337,14 @@ public class V2ProtocolProcessor implements ResponseConsumer, ProtocolProcessor,
 							this.session.transcode(source);
 						}
 						this.next();
+						// A conversion can also return normally before the end of the body (a page limit that
+						// stops it without failing it), while a thread of the engine that read the body ahead is
+						// still inside a read of it. drain() waits for that read and discards the rest of the body,
+						// so that this thread and that one never read the connection together. If the next request
+						// arrives without EOF, it is handled in the next iteration.
+						if (!min.drain()) {
+							continue FOR;
+						}
 					} catch (TranscoderException e) {
 						// Abort mid-body: drain through the client's EOF before reporting (2026-09-28). Earlier reporting
 						// made drivers expecting termination after EOF keep waiting (Python, PHP, Perl) or drop the
@@ -368,9 +402,15 @@ public class V2ProtocolProcessor implements ResponseConsumer, ProtocolProcessor,
 				}
 
 				case V2ClientPackets.CLIENT_RESOURCE -> {
+					// One resolver per reset: replacing it, or dropping it, left the files it had cached behind.
 					if (request.getMode() == 1) {
-						this.clientResolver = new ClientSourceResolver();
-					} else {
+						if (this.clientResolver == null) {
+							this.clientResolver = this.idleClientResolver != null ? this.idleClientResolver
+									: new ClientSourceResolver();
+							this.idleClientResolver = null;
+						}
+					} else if (this.clientResolver != null) {
+						this.idleClientResolver = this.clientResolver;
 						this.clientResolver = null;
 					}
 					this.session.setSourceResolver(this.clientResolver);
@@ -409,7 +449,8 @@ public class V2ProtocolProcessor implements ResponseConsumer, ProtocolProcessor,
 					request.next();
 
 				case V2ClientPackets.ABORT -> {
-					this.session.abort((byte) (this.request.getMode() + 1));
+					// The packet just read: the field is set only while a conversion or a join runs.
+					this.session.abort((byte) (request.getMode() + 1));
 					request.next();
 				}
 
@@ -606,6 +647,10 @@ public class V2ProtocolProcessor implements ResponseConsumer, ProtocolProcessor,
 		if (this.clientResolver != null) {
 			this.clientResolver.dispose();
 			this.clientResolver = null;
+		}
+		if (this.idleClientResolver != null) {
+			this.idleClientResolver.dispose();
+			this.idleClientResolver = null;
 		}
 		this.messageFilters.clear();
 		this.cursorId = -1;

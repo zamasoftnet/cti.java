@@ -108,7 +108,7 @@ class RestConversionGateTest {
 		params.put("rest.requestResource", "true");
 		assertTrue(session.transcode(request("R", params), new MockResponse().response));
 		assertTrue(engine.entered.await(5, TimeUnit.SECONDS), "変換が始まらなかった");
-		assertTimeoutPreemptively(Duration.ofSeconds(10), session::close);
+		assertTimeoutPreemptively(Duration.ofSeconds(10), () -> session.close());
 		assertEquals(0, gate.running());
 	}
 

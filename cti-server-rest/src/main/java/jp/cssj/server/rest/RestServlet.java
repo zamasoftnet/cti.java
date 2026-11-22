@@ -6,12 +6,19 @@ import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.ResourceBundle;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -61,6 +68,15 @@ public class RestServlet extends HttpServlet {
 	private boolean restResolver = false;
 
 	private boolean direct = false;
+
+	/**
+	 * Init parameter of a direct-mode servlet: the host names, besides {@code localhost} and the loopback addresses,
+	 * by which clients may address it, separated by commas or spaces (no ports). See {@link #isDirectRequestAllowed}.
+	 */
+	public static final String DIRECT_HOSTS_PARAM = "direct-hosts";
+
+	/** The names of {@link #DIRECT_HOSTS_PARAM}, in lower case. */
+	private Set<String> directHosts = Collections.emptySet();
 
 	private final LongAdder accessCount = new LongAdder();
 
@@ -143,6 +159,17 @@ public class RestServlet extends HttpServlet {
 		if ("1".equals(direct) || "true".equalsIgnoreCase(direct)) {
 			this.direct = true;
 		}
+		String directHosts = servletConfig.getInitParameter(DIRECT_HOSTS_PARAM);
+		if (directHosts != null) {
+			Set<String> hosts = new HashSet<>();
+			for (String name : directHosts.split("[,\\s]+")) {
+				String host = hostOf(name);
+				if (host != null) {
+					hosts.add(host);
+				}
+			}
+			this.directHosts = hosts;
+		}
 		String restResolver = servletConfig.getInitParameter("rest-resolver");
 		if ("1".equals(restResolver) || "true".equalsIgnoreCase(restResolver)) {
 			this.restResolver = true;
@@ -203,13 +230,29 @@ public class RestServlet extends HttpServlet {
 
 	private void clean(boolean all) {
 		long now = System.currentTimeMillis();
+		List<RestSession> closed = new ArrayList<>();
 		for (Map.Entry<String, RestSession> e : this.idToSession.entrySet()) {
 			RestSession restSession = e.getValue();
 			if ((all || restSession.getAccessed() < now - restSession.timeout)
 					&& this.idToSession.remove(e.getKey(), restSession)) {
 				try {
-					restSession.close();
-				} catch (IOException ex) {
+					// Without waiting for a conversion that is still running: it has been aborted and disposes of the
+					// session when it ends. Waiting here for one session kept every other session from expiring.
+					restSession.close(0L);
+				} catch (IOException | RuntimeException ex) {
+					LOG.log(Level.WARNING, "", ex);
+				}
+				closed.add(restSession);
+			}
+		}
+		if (all) {
+			// The server is stopping: the conversions, all aborted by now, get one bounded wait between them to end
+			// and to release what they hold.
+			long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(RestSession.STOP_WAIT);
+			for (RestSession restSession : closed) {
+				try {
+					restSession.close(Math.max(0L, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
+				} catch (IOException | RuntimeException ex) {
 					LOG.log(Level.WARNING, "", ex);
 				}
 			}
@@ -230,7 +273,16 @@ public class RestServlet extends HttpServlet {
 	protected void startSession(HttpServletRequest req, String id, RestRequest props, long timeout)
 			throws IOException, SecurityException, FileUploadException {
 		RestSession restSession = this.createSession(req, true, props, timeout);
-		this.idToSession.put(id, restSession);
+		// An HTTP session can be opened again under the same id. The session that was there is closed: only
+		// replaced in the map, it could no longer be reached, closed or expired.
+		RestSession previous = this.idToSession.put(id, restSession);
+		if (previous != null) {
+			try {
+				previous.close();
+			} catch (IOException | RuntimeException e) {
+				LOG.log(Level.WARNING, "", e);
+			}
+		}
 	}
 
 	/**
@@ -315,6 +367,14 @@ public class RestServlet extends HttpServlet {
 			ACCESS.info(remoteHost + "からのアクセスを拒否しました");
 			return;
 		}
+		// Direct mode has no authentication and reads local files, and the peer address does not tell who is asking:
+		// a web page whose host name has been pointed at this machine reaches it through the user's own browser.
+		if (this.direct
+				&& !isDirectRequestAllowed(req.getHeader("Host"), req.getHeader("Origin"), this.directHosts)) {
+			ACCESS.info(remoteHost + "からのアクセスを拒否しました (Host または Origin が許可されていません)");
+			res.setStatus(HttpServletResponse.SC_FORBIDDEN);
+			return;
+		}
 
 		this.accessCount.increment();
 		String method = req.getMethod();
@@ -389,7 +449,10 @@ public class RestServlet extends HttpServlet {
 			case "info" -> {
 				// Server information
 				RestSession restSession = this.loadSession(id);
-				if (restSession == null) {
+				// A session made for this request alone is closed with it. Whether there is an id does not tell: the id
+				// of an HTTP session with no REST session behind it left the temporary session open.
+				final boolean temporary = restSession == null;
+				if (temporary) {
 					if (restId != null) {
 						RestServlet.sendMessage(req, res, ERROR_NO_SESSION);
 						return;
@@ -401,7 +464,7 @@ public class RestServlet extends HttpServlet {
 					res.setCharacterEncoding(CHARSET);
 					restSession.info(req, res);
 				} finally {
-					if (id == null) {
+					if (temporary) {
 						restSession.close();
 					}
 				}
@@ -431,7 +494,9 @@ public class RestServlet extends HttpServlet {
 			case "transcode" -> {
 				// Convert a document
 				RestSession restSession = this.loadSession(id);
-				if (restSession == null) {
+				// A session made for this request alone is closed with it (see "info")
+				final boolean temporary = restSession == null;
+				if (temporary) {
 					if (restId != null) {
 						RestServlet.sendMessage(req, res, ERROR_NO_SESSION);
 						return;
@@ -444,23 +509,14 @@ public class RestServlet extends HttpServlet {
 							RestServlet.sendMessage(req, res, ERROR_NO_DOCUMENT);
 						}
 					} catch (ConversionRefusedException e) {
-						// Refused without waiting (2026-10-03). Both clients that check the status code (cti.li's PHP)
-						// and those that check the XML code (the Java REST driver) recognize the failure.
-						res.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
-						res.setHeader("Retry-After", RETRY_AFTER_SECONDS);
-						if (e.getArgs() == null) {
-							RestServlet.sendMessage(req, res, e.getCode());
-						} else {
-							RestServlet.sendMessage(req, res, e.getCode(),
-									CTIMessageHelper.toString(e.getCode(), e.getArgs()));
-						}
+						RestServlet.sendRefused(req, res, e);
 					} catch (TranscoderException e) {
 						if (e.getState() == TranscoderException.STATE_BROKEN) {
 							RestServlet.sendBrokenTranscode(req, res, e);
 						}
 					}
 				} finally {
-					if (id == null) {
+					if (temporary) {
 						restSession.close();
 					}
 				}
@@ -526,7 +582,13 @@ public class RestServlet extends HttpServlet {
 					RestServlet.sendMessage(req, res, ERROR_NO_SESSION);
 					return;
 				}
-				restSession.reset();
+				try {
+					restSession.reset();
+				} catch (ConversionRefusedException e) {
+					// The conversion was aborted but has not ended yet: the session is not reset
+					RestServlet.sendRefused(req, res, e);
+					return;
+				}
 			}
 
 			case "close" -> {
@@ -571,6 +633,105 @@ public class RestServlet extends HttpServlet {
 			LOG.log(Level.SEVERE, "Unexpected error.", e);
 			RestServlet.sendMessage(req, res, CTIMessageCodes.FATAL_UNEXPECTED);
 		}
+	}
+
+	/**
+	 * Reports a request that was refused without waiting: HTTP 503 with {@code Retry-After} and the code in the
+	 * message, so that both clients that check the status code (cti.li's PHP) and those that check the XML code (the
+	 * Java REST driver) recognize the failure (2026-10-03). A session that was closed meanwhile is reported like a
+	 * session that does not exist.
+	 */
+	private static void sendRefused(final HttpServletRequest req, final HttpServletResponse res,
+			final ConversionRefusedException e) throws ServletException, IOException {
+		if (e.getCode() == ERROR_NO_SESSION) {
+			RestServlet.sendMessage(req, res, ERROR_NO_SESSION);
+			return;
+		}
+		res.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+		res.setHeader("Retry-After", RETRY_AFTER_SECONDS);
+		if (e.getArgs() == null) {
+			RestServlet.sendMessage(req, res, e.getCode());
+		} else {
+			RestServlet.sendMessage(req, res, e.getCode(), CTIMessageHelper.toString(e.getCode(), e.getArgs()));
+		}
+	}
+
+	/**
+	 * Whether a request to a direct-mode servlet may be served, judged by its {@code Host} and {@code Origin}
+	 * headers.
+	 *
+	 * <p>
+	 * Direct mode serves whoever connects, without authentication, and reads local files. Checking the peer address
+	 * is not enough for it: a web page whose host name is re-pointed to the address of this machine (DNS rebinding)
+	 * has the user's browser send its requests from the machine itself, and is of the same origin as the servlet. Such
+	 * a request still names the page's host in its {@code Host} header, so only requests addressed to
+	 * {@code localhost}, to a loopback address, or to a name the operator has listed are served. A request that a page
+	 * of another host makes directly carries that host in {@code Origin}, and is refused as well.
+	 * </p>
+	 *
+	 * @param host         the {@code Host} header ({@code host[:port]}), or null
+	 * @param origin       the {@code Origin} header, or null if the request has none
+	 * @param allowedHosts further host names to serve, in lower case and without ports
+	 * @return true if the request may be served
+	 */
+	public static boolean isDirectRequestAllowed(final String host, final String origin,
+			final Set<String> allowedHosts) {
+		final String requestHost = hostOf(host);
+		if (requestHost == null || !(isLoopbackName(requestHost) || allowedHosts.contains(requestHost))) {
+			return false;
+		}
+		if (origin == null) {
+			return true;
+		}
+		// scheme://host[:port]. Anything else, "null" included, does not name the host of this servlet.
+		final int authority = origin.indexOf("://");
+		return authority != -1 && requestHost.equals(hostOf(origin.substring(authority + 3)));
+	}
+
+	/**
+	 * The host of {@code host[:port]}, in lower case and without the brackets of an IPv6 literal; null if the value
+	 * has no such form.
+	 */
+	static String hostOf(final String authority) {
+		if (authority == null) {
+			return null;
+		}
+		String host = authority.trim();
+		final String port;
+		if (host.startsWith("[")) {
+			final int end = host.indexOf(']');
+			if (end == -1) {
+				return null;
+			}
+			port = host.substring(end + 1);
+			host = host.substring(1, end);
+		} else {
+			final int colon = host.indexOf(':');
+			port = colon == -1 ? "" : host.substring(colon);
+			host = colon == -1 ? host : host.substring(0, colon);
+		}
+		if (host.isEmpty() || !(port.isEmpty() || port.matches(":[0-9]*"))) {
+			return null;
+		}
+		return host.toLowerCase(Locale.ROOT);
+	}
+
+	/** Whether a host name, as {@link #hostOf} returns it, is {@code localhost} or a loopback address literal. */
+	private static boolean isLoopbackName(final String host) {
+		if (host.equals("localhost") || host.equals("::1") || host.equals("0:0:0:0:0:0:0:1")) {
+			return true;
+		}
+		// 127.0.0.0/8, written as four decimal numbers
+		final String[] parts = host.split("\\.", -1);
+		if (parts.length != 4 || !parts[0].equals("127")) {
+			return false;
+		}
+		for (final String part : parts) {
+			if (!part.matches("[0-9]{1,3}") || Integer.parseInt(part) > 255) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	static MultipartFailure classifyMultipartFailure(Throwable exception) {
