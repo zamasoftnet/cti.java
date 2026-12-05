@@ -106,7 +106,7 @@ public interface CTISession extends Closeable {
 	 * You must call this method before any transcode method.
 	 * </p>
 	 * 
-	 * @param SourceMetadata
+	 * @param metaSource
 	 *            Metadata for the resource data.
 	 * @return An output stream to the server.
 	 * @throws IOException
@@ -145,7 +145,7 @@ public interface CTISession extends Closeable {
 	 * <strong>Always close the output stream after sending the document body. </strong>
 	 * </p>
 	 * 
-	 * @param SourceMetadata
+	 * @param metaSource
 	 *            Metadata for the main document.
 	 * @return An output stream to the server.
 	 * @throws IOException

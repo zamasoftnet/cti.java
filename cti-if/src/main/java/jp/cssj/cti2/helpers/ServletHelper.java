@@ -34,7 +34,7 @@ public final class ServletHelper {
 	/**
 	 * Returns a Content-Type header value with a charset parameter.
 	 * 
-	 * @param SourceMetadata
+	 * @param metaSource
 	 *            Metadata for the data.
 	 * @return The Content-Type header with a charset parameter.
 	 */

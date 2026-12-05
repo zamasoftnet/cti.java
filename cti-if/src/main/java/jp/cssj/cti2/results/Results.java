@@ -22,7 +22,7 @@ public interface Results {
 	/**
 	 * Returns a builder for constructing the next processing result.
 	 * 
-	 * @param SourceMetadata
+	 * @param metaSource
 	 *            Metadata for the output data.
 	 * @return The data builder object.
 	 * @throws IOException

@@ -90,9 +90,9 @@
     "ja": "<p>\nリソースを送信します。\n</p>\n<p>\nこのメソッドは各transcodeメソッドの前に呼ぶ必要があります。\n</p>\n\n@param source\n           リソースのデータソース。\n@throws IOException"
   },
   "jp.cssj.cti2.CTISession#resource(SourceMetadata)": {
-    "hash": "8fb898e8a7f5927f",
-    "en": "<p>\nReturns an output stream for sending a resource.\n</p>\n<p>\n<strong>Always close the output stream after sending the resource. </strong>\n</p>\n<p>\nYou must call this method before any transcode method.\n</p>\n\n@param SourceMetadata\n           Metadata for the resource data.\n@return An output stream to the server.\n@throws IOException",
-    "ja": "<p>\nリソースを送信するための出力ストリームを返します。\n</p>\n<p>\n<strong>リソースを送信した後、出力ストリームは必ずクローズしてください。 </strong>\n</p>\n<p>\nこのメソッドは各transcodeメソッドの前に呼ぶ必要があります。\n</p>\n\n@param SourceMetadata\n           リソースデータのメタ情報。\n@return サーバーへの出力ストリーム。\n@throws IOException"
+    "hash": "f5667b1f96f4a0d7",
+    "en": "<p>\nReturns an output stream for sending a resource.\n</p>\n<p>\n<strong>Always close the output stream after sending the resource. </strong>\n</p>\n<p>\nYou must call this method before any transcode method.\n</p>\n\n@param metaSource\n           Metadata for the resource data.\n@return An output stream to the server.\n@throws IOException",
+    "ja": "<p>\nリソースを送信するための出力ストリームを返します。\n</p>\n<p>\n<strong>リソースを送信した後、出力ストリームは必ずクローズしてください。 </strong>\n</p>\n<p>\nこのメソッドは各transcodeメソッドの前に呼ぶ必要があります。\n</p>\n\n@param metaSource\n           リソースデータのメタ情報。\n@return サーバーへの出力ストリーム。\n@throws IOException"
   },
   "jp.cssj.cti2.CTISession#setContinuous(boolean)": {
     "hash": "1953a3fc65e0e033",
@@ -125,9 +125,9 @@
     "ja": "<p>\nメインドキュメントをデータソースから取得して変換します。\n</p>\n\n@param source\n           メインドキュメントのデータソース。\n@throws IOException"
   },
   "jp.cssj.cti2.CTISession#transcode(SourceMetadata)": {
-    "hash": "abfeb6c234d56f33",
-    "en": "<p>\nReturns an output stream for sending the main document.\n</p>\n<p>\n<strong>Always close the output stream after sending the document body. </strong>\n</p>\n\n@param SourceMetadata\n           Metadata for the main document.\n@return An output stream to the server.\n@throws IOException",
-    "ja": "<p>\nメインドキュメントを送信するための出力ストリームを返します。\n</p>\n<p>\n<strong>本体を送信した後、出力ストリームは必ずクローズしてください。 </strong>\n</p>\n\n@param SourceMetadata\n           メインドキュメントのメタ情報。\n@return サーバーへの出力ストリーム。\n@throws IOException"
+    "hash": "990a016e7397c809",
+    "en": "<p>\nReturns an output stream for sending the main document.\n</p>\n<p>\n<strong>Always close the output stream after sending the document body. </strong>\n</p>\n\n@param metaSource\n           Metadata for the main document.\n@return An output stream to the server.\n@throws IOException",
+    "ja": "<p>\nメインドキュメントを送信するための出力ストリームを返します。\n</p>\n<p>\n<strong>本体を送信した後、出力ストリームは必ずクローズしてください。 </strong>\n</p>\n\n@param metaSource\n           メインドキュメントのメタ情報。\n@return サーバーへの出力ストリーム。\n@throws IOException"
   },
   "jp.cssj.cti2.CTISession#transcode(URI)": {
     "hash": "948bb6807e850304",
@@ -400,9 +400,9 @@
     "ja": "サーブレットからドキュメント変換サーバーを利用する際のユーティリティです。\n\n@author MIYABE Tatsuhiko\n@version $Id: ServletHelper.java 1552 2018-04-26 01:43:24Z miyabe $"
   },
   "jp.cssj.cti2.helpers.ServletHelper#getContentType(SourceMetadata)": {
-    "hash": "c4fcc26832a2ce10",
-    "en": "Returns a Content-Type header value with a charset parameter.\n\n@param SourceMetadata\n           Metadata for the data.\n@return The Content-Type header with a charset parameter.",
-    "ja": "charsetパラメータつきのContent-Typeヘッダ値を返します。\n\n@param SourceMetadata\n           データのメタ情報。\n@return charsetパラメータつきのContent-Typeヘッダ。"
+    "hash": "2e3ec53ac3011529",
+    "en": "Returns a Content-Type header value with a charset parameter.\n\n@param metaSource\n           Metadata for the data.\n@return The Content-Type header with a charset parameter.",
+    "ja": "charsetパラメータつきのContent-Typeヘッダ値を返します。\n\n@param metaSource\n           データのメタ情報。\n@return charsetパラメータつきのContent-Typeヘッダ。"
   },
   "jp.cssj.cti2.helpers.ServletHelper#setServletResponse(CTISession,ServletResponse)": {
     "hash": "587b6b7f343b6ca9",
@@ -450,9 +450,9 @@
     "ja": "サーブレットからドキュメント変換サーバーを利用する際のユーティリティです。\n\n@author MIYABE Tatsuhiko\n@version $Id: ServletHelper.java 1552 2018-04-26 01:43:24Z miyabe $"
   },
   "jp.cssj.cti2.helpers.jakarta.ServletHelper#getContentType(SourceMetadata)": {
-    "hash": "c4fcc26832a2ce10",
-    "en": "Returns a Content-Type header value with a charset parameter.\n\n@param SourceMetadata\n           Metadata for the data.\n@return The Content-Type header with a charset parameter.",
-    "ja": "charsetパラメータつきのContent-Typeヘッダ値を返します。\n\n@param SourceMetadata\n           データのメタ情報。\n@return charsetパラメータつきのContent-Typeヘッダ。"
+    "hash": "2e3ec53ac3011529",
+    "en": "Returns a Content-Type header value with a charset parameter.\n\n@param metaSource\n           Metadata for the data.\n@return The Content-Type header with a charset parameter.",
+    "ja": "charsetパラメータつきのContent-Typeヘッダ値を返します。\n\n@param metaSource\n           データのメタ情報。\n@return charsetパラメータつきのContent-Typeヘッダ。"
   },
   "jp.cssj.cti2.helpers.jakarta.ServletHelper#setServletResponse(CTISession,ServletResponse)": {
     "hash": "587b6b7f343b6ca9",
@@ -540,9 +540,9 @@
     "ja": "次の結果を出力可能であればtrueを返します。\n\n@return 次の結果を出力可能であればtrueそうでなければfalse。"
   },
   "jp.cssj.cti2.results.Results#nextBuilder(SourceMetadata)": {
-    "hash": "e9af6f804a4b0149",
-    "en": "Returns a builder for constructing the next processing result.\n\n@param SourceMetadata\n           Metadata for the output data.\n@return The data builder object.\n@throws IOException",
-    "ja": "次の処理結果を構築するためのビルダを返します。\n\n@param SourceMetadata\n           出力データのメタ情報。\n@return データ構築オブジェクト。\n@throws IOException"
+    "hash": "4bb2e7c6ae18e3c6",
+    "en": "Returns a builder for constructing the next processing result.\n\n@param metaSource\n           Metadata for the output data.\n@return The data builder object.\n@throws IOException",
+    "ja": "次の処理結果を構築するためのビルダを返します。\n\n@param metaSource\n           出力データのメタ情報。\n@return データ構築オブジェクト。\n@throws IOException"
   },
   "jp.cssj.cti2.results.SingleResult": {
     "hash": "bdf84507c9f7ecb1",
@@ -1229,6 +1229,11 @@
     "en": "@author MIYABE Tatsuhiko\n@version $Id: RestServlet.java 1554 2018-04-26 03:34:02Z miyabe $",
     "ja": "@author MIYABE Tatsuhiko\n@version $Id: RestServlet.java 1554 2018-04-26 03:34:02Z miyabe $"
   },
+  "jp.cssj.server.rest.RestServlet#DIRECT_HOSTS_PARAM": {
+    "hash": "401d95423ca6c3b4",
+    "en": "Init parameter of a direct-mode servlet: the host names, besides {@code localhost} and the loopback addresses,\nby which clients may address it, separated by commas or spaces (no ports). See {@link #isDirectRequestAllowed}.",
+    "ja": "ダイレクトモードのサーブレットの初期化パラメータです。{@code localhost}とループバックアドレスのほかに、\nクライアントがこのサーブレットを指すのに使ってよいホスト名を、カンマまたは空白で区切って書きます(ポートは\n書きません)。{@link #isDirectRequestAllowed}を参照してください。"
+  },
   "jp.cssj.server.rest.RestServlet#ERROR_AUTHENTICATION_FAILURE": {
     "hash": "0ddedf905779bc0b",
     "en": "Authentication failed.",
@@ -1293,6 +1298,11 @@
     "hash": "7220650e38022aaa",
     "en": "Concurrent conversion limit (for status reporting).",
     "ja": "同時変換数の制限(状態の報告用)。"
+  },
+  "jp.cssj.server.rest.RestServlet#isDirectRequestAllowed(String,String,Set)": {
+    "hash": "fb024d25df4d6192",
+    "en": "Whether a request to a direct-mode servlet may be served, judged by its {@code Host} and {@code Origin}\nheaders.\n\n<p>\nDirect mode serves whoever connects, without authentication, and reads local files. Checking the peer address\nis not enough for it: a web page whose host name is re-pointed to the address of this machine (DNS rebinding)\nhas the user's browser send its requests from the machine itself, and is of the same origin as the servlet. Such\na request still names the page's host in its {@code Host} header, so only requests addressed to\n{@code localhost}, to a loopback address, or to a name the operator has listed are served. A request that a page\nof another host makes directly carries that host in {@code Origin}, and is refused as well.\n</p>\n\n@param host         the {@code Host} header ({@code host[:port]}), or null\n@param origin       the {@code Origin} header, or null if the request has none\n@param allowedHosts further host names to serve, in lower case and without ports\n@return true if the request may be served",
+    "ja": "ダイレクトモードのサーブレットへの要求に応えてよいかを、{@code Host}ヘッダと{@code Origin}ヘッダで\n判断します。\n\n<p>\nダイレクトモードは、接続してきた相手に認証なしで応え、ローカルのファイルを読みます。そのため相手の\nアドレスを確かめるだけでは足りません。ホスト名をこのマシンのアドレスへ向け直したWebページ\n(DNSリバインディング)は、利用者のブラウザにこのマシン自身から要求を送らせ、しかもサーブレットと\n同じオリジンになります。そうした要求も{@code Host}ヘッダにはそのページのホストを書いているので、\n{@code localhost}、ループバックアドレス、または運用者が並べた名前に宛てた要求にだけ応えます。\n別のホストのページが直接送る要求は{@code Origin}にそのホストを持つので、これも拒否します。\n</p>\n\n@param host         {@code Host}ヘッダ({@code host[:port]})、またはnull\n@param origin       {@code Origin}ヘッダ。要求に無ければnull\n@param allowedHosts ほかに応えるホスト名(小文字、ポートなし)\n@return 要求に応えてよければtrue"
   },
   "jp.cssj.server.rest.RestServlet#loadSession(String)": {
     "hash": "341785bdf589e39f",
