@@ -458,6 +458,11 @@ public class V2ProtocolProcessor implements ResponseConsumer, ProtocolProcessor,
 					this.request = request;
 					try {
 						this.session.join();
+					} catch (TranscoderException e) {
+						// A join that fails (a document of the run failed inside its conversion, or the output cannot
+						// be finished) is reported like a conversion that fails (2026-12-24: the exception left this
+						// loop and the connection was dropped without an answer).
+						this.abort(e);
 					} finally {
 						this.request = null;
 						this.leaveGate();
