@@ -1088,6 +1088,11 @@ public class RestSession {
 							e = charset;
 						}
 						this.resource(new SimpleSourceMetadata(rsrcURI, mimeType, e, data.length), data);
+						uri = null;
+						mimeType = null;
+						encoding = null;
+					} else if (field.name.equals("rest.id")) {
+						restReq.checkSessionId(field.value);
 					} else if (field.name.equals("rest.uri")) {
 						uri = field.value;
 					} else if (field.name.equals("rest.mimeType")) {
@@ -1264,6 +1269,11 @@ public class RestSession {
 							}
 							SourceMetadata metaSource = new SimpleSourceMetadata(rsrcURI, mimeType, enc, data.length);
 							this.resource(metaSource, data);
+							uri = null;
+							mimeType = null;
+							encoding = null;
+						} else if (field.name.equals("rest.id")) {
+							restReq.checkSessionId(field.value);
 						} else if (field.name.equals("rest.uri")) {
 							uri = field.value;
 						} else if (field.name.equals("rest.mimeType")) {
@@ -1335,6 +1345,10 @@ public class RestSession {
 			if (!async) {
 				resolverMode = false;
 				continuous = false;
+			} else if (restReq.hasOwnSession()) {
+				// Nobody could ask for the result: the session ends with this request (2026-12-30: it answered OK)
+				RestServlet.sendMessage(req, res, RestServlet.ERROR_NO_SESSION);
+				return true;
 			}
 			if (mainSource != null) {
 				final TranscodeTask task = this.reserve(continuous);

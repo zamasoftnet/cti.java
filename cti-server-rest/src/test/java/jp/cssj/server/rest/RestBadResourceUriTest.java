@@ -25,7 +25,7 @@ class RestBadResourceUriTest {
 		final RestSession session = new RestSession(engine, false, false, 60000L, ConversionGate.UNLIMITED);
 
 		assertTrue(session.transcode(
-				Request.multipart(new Part("rest.uri", null, "%zz"), new Part("rest.main", null, "<p>x</p>")).parsed(),
+				Request.multipart(new Part("rest.uri", null, "http://"), new Part("rest.main", null, "<p>x</p>")).parsed(),
 				new Response().response));
 
 		assertEquals(1, engine.completed.get(), "the document was not converted");
@@ -38,7 +38,7 @@ class RestBadResourceUriTest {
 		final RestSession session = new RestSession(engine, true, false, 60000L, ConversionGate.UNLIMITED);
 
 		assertTrue(session.transcode(
-				Request.multipart(new Part("rest.uri", null, "%zz"), new Part("rest.main", null, "<p>x</p>")).parsed(),
+				Request.multipart(new Part("rest.uri", null, "http://"), new Part("rest.main", null, "<p>x</p>")).parsed(),
 				new Response().response));
 
 		assertEquals(1, engine.completed.get(), "the document was not converted");

@@ -112,6 +112,26 @@ public class RestRequest {
 	private Object nextItem = null;
 	private byte nextType = NONE;
 
+	/** The session that takes the parts of this request, and whether it is one of its own that ends with it. */
+	private String sessionId = null;
+	private boolean ownSession = false;
+
+	void setSession(final String sessionId, final boolean own) {
+		this.sessionId = sessionId;
+		this.ownSession = own;
+	}
+
+	boolean hasOwnSession() {
+		return this.ownSession;
+	}
+
+	/** Refuses a {@code rest.id} read while the parts are taken, unless it names the session that takes them. */
+	void checkSessionId(final String id) throws LateSessionException {
+		if (!id.isBlank() && (this.ownSession || this.sessionId != null && !id.trim().equals(this.sessionId))) {
+			throw new LateSessionException();
+		}
+	}
+
 	// Values already read
 	private Map<String, String> nameToValue = null;
 	// List of query string fields and fields already read

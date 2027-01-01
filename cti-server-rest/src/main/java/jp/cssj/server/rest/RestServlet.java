@@ -488,6 +488,7 @@ public class RestServlet extends HttpServlet {
 					RestServlet.sendMessage(req, res, ERROR_NO_SESSION);
 					return;
 				}
+				restReq.setSession(id, false);
 				restSession.resources(req, res);
 			}
 
@@ -503,6 +504,7 @@ public class RestServlet extends HttpServlet {
 					}
 					restSession = this.createSession(req, false, restReq, -1L);
 				}
+				restReq.setSession(id, temporary);
 				try {
 					try {
 						if (!restSession.transcode(req, res)) {
@@ -611,6 +613,10 @@ public class RestServlet extends HttpServlet {
 		} catch (SecurityException e) {
 			RestServlet.sendMessage(req, res, ERROR_AUTHENTICATION_FAILURE);
 			LOG.log(Level.FINE, "Authentication failure.", e);
+		} catch (LateSessionException e) {
+			res.setStatus(HttpServletResponse.SC_BAD_REQUEST);
+			RestServlet.sendMessage(req, res, ERROR_BAD_REQUEST, BUNDLE.getString("late-session"));
+			LOG.log(Level.FINE, "Request rejected.", e);
 		} catch (FileUploadException e) {
 			RestServlet.sendMultipartFailure(req, res, e);
 		} catch (URISyntaxException e) {
